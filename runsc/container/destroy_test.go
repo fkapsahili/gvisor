@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
@@ -375,6 +376,151 @@ func TestNewExistingContainer(t *testing.T) {
 	}
 	if events := w.events(t); len(events) != 0 {
 		t.Errorf("New() changed files of the existing container: %+v", events)
+	}
+}
+
+// testContainer saves the state of a new container with a rootfs filestore, and
+// returns the container.
+func testContainer(t *testing.T, stateDir, rootDir string, createdAt time.Time) *Container {
+	t.Helper()
+	c := &Container{
+		ID:              "container",
+		Spec:            &specs.Spec{Root: &specs.Root{Path: rootDir}},
+		Status:          Stopped,
+		CreatedAt:       createdAt,
+		Saver:           StateFile{RootDir: stateDir, ID: FullID{SandboxID: "container", ContainerID: "container"}},
+		allowWrite:      true,
+		GoferMountConfs: specutils.GoferMountConfFlags{{Lower: specutils.Lisafs, Upper: specutils.SelfOverlay}},
+	}
+	if err := c.Saver.LockForNew(); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Saver.UnlockOrDie()
+	if err := c.saveLocked(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sentryapi.SelfFilestorePath(rootDir, c.sandboxID()), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// startGofer starts a process that stands in for the gofer of c.
+func startGofer(t *testing.T, c *Container) *exec.Cmd {
+	t.Helper()
+	gofer := exec.Command("sleep", "1000")
+	if err := gofer.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = gofer.Process.Kill()
+		_ = gofer.Wait()
+	})
+	c.GoferPid.Store(gofer.Process.Pid)
+	c.goferIsChild = true
+	return gofer
+}
+
+// Destroy must not touch a container that reused the ID after another process
+// destroyed the original container.
+func TestDestroyReplacedContainer(t *testing.T) {
+	stateDir, rootDir := t.TempDir(), t.TempDir()
+	now := time.Now()
+	stale := testContainer(t, stateDir, rootDir, now)
+	if err := stale.Saver.Destroy(); err != nil {
+		t.Fatal(err)
+	}
+	replacement := testContainer(t, stateDir, rootDir, now.Add(time.Nanosecond))
+	gofer := startGofer(t, replacement)
+	// Destroy kills this process if it stops the stale container.
+	stale.GoferPid.Store(gofer.Process.Pid)
+	stale.goferIsChild = true
+
+	w := watchDirs(t, unix.IN_CREATE|unix.IN_DELETE|unix.IN_MODIFY|unix.IN_MOVE, stateDir, rootDir)
+	// Destroy is idempotent.
+	for range 2 {
+		if err := stale.Destroy(); err != nil {
+			t.Errorf("Destroy() of the replaced container failed: %v", err)
+		}
+	}
+	if events := w.events(t); len(events) != 0 {
+		t.Errorf("Destroy() changed files of the new container: %+v", events)
+	}
+	if err := unix.Kill(gofer.Process.Pid, 0); err != nil {
+		t.Errorf("Destroy() stopped the gofer of the new container: Kill(gofer, 0) = %v", err)
+	}
+	if stale.Status != Stopped {
+		t.Errorf("status after Destroy() = %v, want %v", stale.Status, Stopped)
+	}
+}
+
+// A change to the state file does not make it another container.
+func TestDestroyChangedStateFile(t *testing.T) {
+	stateDir, rootDir := t.TempDir(), t.TempDir()
+	now := time.Now()
+	c := testContainer(t, stateDir, rootDir, now)
+	other := &Container{ID: c.ID, Spec: c.Spec, CreatedAt: now, Saver: StateFile{RootDir: stateDir, ID: c.Saver.ID}, allowWrite: true}
+	if err := other.Saver.lock(); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.saveLocked(); err != nil {
+		t.Fatal(err)
+	}
+	other.Saver.UnlockOrDie()
+
+	if err := c.Destroy(); err != nil {
+		t.Fatalf("Destroy() failed: %v", err)
+	}
+	for _, dir := range []string{stateDir, rootDir} {
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Errorf("ReadDir(%q) = %v, %v, want no files", dir, entries, err)
+		}
+	}
+}
+
+// If the state file is missing, Destroy must still free the resources of the
+// container, and must not leave a lock file behind.
+func TestDestroyMissingStateFile(t *testing.T) {
+	stateDir, rootDir := t.TempDir(), t.TempDir()
+	c := testContainer(t, stateDir, rootDir, time.Now())
+	if err := c.Saver.Destroy(); err != nil {
+		t.Fatal(err)
+	}
+	gofer := startGofer(t, c)
+
+	// Destroy is idempotent.
+	for range 2 {
+		if err := c.Destroy(); err != nil {
+			t.Errorf("Destroy() failed: %v", err)
+		}
+		for _, dir := range []string{stateDir, rootDir} {
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Errorf("ReadDir(%q) = %v, %v, want no files", dir, entries, err)
+			}
+		}
+	}
+	if err := unix.Kill(gofer.Process.Pid, 0); err != unix.ESRCH {
+		t.Errorf("Kill(gofer, 0) = %v after Destroy(), want %v", err, unix.ESRCH)
+	}
+}
+
+// If Destroy cannot tell which container the state file belongs to, it must not
+// delete anything.
+func TestDestroyInvalidStateFile(t *testing.T) {
+	stateDir, rootDir := t.TempDir(), t.TempDir()
+	c := testContainer(t, stateDir, rootDir, time.Now())
+	if err := os.Remove(c.Saver.statePath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(c.Saver.statePath(), []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := watchDirs(t, unix.IN_DELETE, stateDir, rootDir)
+	if err := c.Destroy(); err == nil {
+		t.Error("Destroy() succeeded, want an error")
+	}
+	if events := w.events(t); len(events) != 0 {
+		t.Errorf("Destroy() deleted files: %+v", events)
 	}
 }
 

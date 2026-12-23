@@ -336,19 +336,10 @@ func (s *StateFile) lock() error {
 // containers with the same ID.
 //
 // Creation removes a rootfs filestore that it finds as stale, so it relies on
-// the lock to make the ID exclusive. Destroy deletes the lock file with the lock
-// held, and a lock on a deleted file does not exclude processes that lock the
-// file that replaced it. Hence, this retries until it locks the current file.
+// the lock to make the ID exclusive.
 func (s *StateFile) LockForNew() error {
-	for {
-		current, err := s.lockAndCheckCurrent()
-		if err != nil {
-			return err
-		}
-		if current {
-			break
-		}
-		s.UnlockOrDie()
+	if err := s.lockCurrent(); err != nil {
+		return err
 	}
 
 	// Checks if the container already exists by looking for the metadata file.
@@ -360,6 +351,24 @@ func (s *StateFile) LockForNew() error {
 		return fmt.Errorf("looking for existing container: %v", err)
 	}
 	return nil
+}
+
+// lockCurrent acquires the lock on the file that is at lockPath, so that it
+// excludes all processes that lock the container ID later. Destroy deletes the
+// lock file with the lock held, so lock() can return with a lock on a deleted
+// file. Such a lock does not exclude processes that lock the file that replaced
+// it. Hence, this retries until it locks the current file.
+func (s *StateFile) lockCurrent() error {
+	for {
+		current, err := s.lockAndCheckCurrent()
+		if err != nil {
+			return err
+		}
+		if current {
+			return nil
+		}
+		s.UnlockOrDie()
+	}
 }
 
 // lockAndCheckCurrent acquires the lock and returns whether the locked file is

@@ -1211,19 +1211,51 @@ func (c *Container) HostPIDs() ([]int, error) {
 }
 
 // Destroy stops all processes and frees all resources associated with the
-// container.
+// container. It does nothing if another process already destroyed the container
+// and its ID was reused.
 func (c *Container) Destroy() error {
 	c.requireAllowWrite()
 	log.Debugf("Destroy container, cid: %s", c.ID)
 
-	if err := c.Saver.lock(); err != nil {
+	if err := c.Saver.lockCurrent(); err != nil {
 		return err
 	}
 	defer func() {
 		c.Saver.UnlockOrDie()
 		_ = c.Saver.close()
 	}()
+	replaced, err := c.replacedLocked()
+	if err != nil {
+		err = fmt.Errorf("checking if container %q was replaced: %w", c.ID, err)
+		log.Warningf("Not destroying container: %v", err)
+		return err
+	}
+	if replaced {
+		log.Infof("Container %q was already destroyed and its ID was reused", c.ID)
+		c.changeStatus(Stopped)
+		return nil
+	}
 	return c.destroyLocked(nil)
+}
+
+// replacedLocked returns true if the state file belongs to another container
+// that reused the ID of c.
+//
+// Preconditions: c.Saver is locked with lockCurrent().
+func (c *Container) replacedLocked() (bool, error) {
+	if c.Saver.unchangedLocked() {
+		return false, nil
+	}
+	saved := &Container{}
+	if err := c.Saver.loadLocked(saved); err != nil {
+		if os.IsNotExist(err) {
+			// Creation holds the lock until it saves the state file or fails, so no
+			// other container has this ID.
+			return false, nil
+		}
+		return false, err
+	}
+	return !saved.CreatedAt.Equal(c.CreatedAt), nil
 }
 
 // destroyLocked implements Destroy. If rootCgroup is not nil, it is the cgroup
@@ -1687,6 +1719,10 @@ func (c *Container) reloadLocked() error {
 	saved := &Container{}
 	if err := c.Saver.loadLocked(saved); err != nil {
 		return fmt.Errorf("loading container metadata: %w", err)
+	}
+	if !saved.CreatedAt.Equal(c.CreatedAt) {
+		c.Saver.setLoaded(nil)
+		return fmt.Errorf("container %q was destroyed and its ID was reused", c.ID)
 	}
 	// Stopped is final, and c may know it from CheckStopped or Wait only.
 	if c.Status != Stopped {
