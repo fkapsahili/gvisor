@@ -334,9 +334,21 @@ func (s *StateFile) lock() error {
 // LockForNew acquires the lock and checks if the state file doesn't exist. This
 // is done to ensure that more than one creation didn't race to create
 // containers with the same ID.
+//
+// Creation removes a rootfs filestore that it finds as stale, so it relies on
+// the lock to make the ID exclusive. Destroy deletes the lock file with the lock
+// held, and a lock on a deleted file does not exclude processes that lock the
+// file that replaced it. Hence, this retries until it locks the current file.
 func (s *StateFile) LockForNew() error {
-	if err := s.lock(); err != nil {
-		return err
+	for {
+		current, err := s.lockAndCheckCurrent()
+		if err != nil {
+			return err
+		}
+		if current {
+			break
+		}
+		s.UnlockOrDie()
 	}
 
 	// Checks if the container already exists by looking for the metadata file.
@@ -348,6 +360,32 @@ func (s *StateFile) LockForNew() error {
 		return fmt.Errorf("looking for existing container: %v", err)
 	}
 	return nil
+}
+
+// lockAndCheckCurrent acquires the lock and returns whether the locked file is
+// still at lockPath. The lock is not held if it returns an error.
+func (s *StateFile) lockAndCheckCurrent() (bool, error) {
+	// Hold the file open so that its inode number cannot be reused. A deleted
+	// lock file never returns to lockPath, so if this file is there before and
+	// after lock() opens lockPath, it is the file that lock() locked.
+	f, err := os.OpenFile(s.lockPath(), os.O_RDONLY|os.O_CREATE, 0600)
+	if err != nil {
+		return false, fmt.Errorf("opening lock file: %w", err)
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil {
+		return false, fmt.Errorf("checking lock file: %w", err)
+	}
+	if err := s.lock(); err != nil {
+		return false, err
+	}
+	after, err := os.Stat(s.lockPath())
+	if err != nil && !os.IsNotExist(err) {
+		s.UnlockOrDie()
+		return false, fmt.Errorf("checking lock file: %w", err)
+	}
+	return err == nil && os.SameFile(before, after), nil
 }
 
 // unlock globally unlocks all locking operations for the container.

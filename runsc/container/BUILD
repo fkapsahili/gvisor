@@ -131,9 +131,12 @@ go_test(
     embed = [":container"],
     deps = [
         "//runsc/boot/sentryapi",
+        "//runsc/cgroup",
         "//runsc/config",
+        "//runsc/sandbox",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 
@@ -229,6 +232,7 @@ go_test(
     name = "state_file_test",
     srcs = ["state_file_test.go"],
     embed = [":container"],
+    deps = ["@com_github_gofrs_flock//:go_default_library"],
 )
 
 go_test(

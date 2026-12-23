@@ -18,7 +18,11 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/gofrs/flock"
 )
 
 var findContainerIDBenchmarkSink FullID
@@ -167,6 +171,83 @@ func TestFindContainerIDNotFoundAndInvalid(t *testing.T) {
 		}
 		if _, err := findContainerID(rootDir, "", rootOnly); err == nil || !strings.Contains(err.Error(), "ambiguous") {
 			t.Errorf("findContainerID(%q, rootOnly=%t): got err=%v, want ambiguous error", "", rootOnly, err)
+		}
+	}
+}
+
+// If LockForNew gets the lock on a deleted lock file, it must retry on the
+// current one, to exclude processes that open the lock file later.
+func TestLockForNewAfterDestroy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// recreate is true if another process creates a new lock file before the
+		// lock on the deleted file is released.
+		recreate bool
+	}{
+		{name: "deleted"},
+		{name: "recreated", recreate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := t.TempDir()
+			id := FullID{SandboxID: "sandbox", ContainerID: "container"}
+			owner := StateFile{RootDir: rootDir, ID: id}
+			if err := owner.lock(); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(owner.lockPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			waiter := StateFile{RootDir: rootDir, ID: id}
+			locked := make(chan error, 1)
+			go func() { locked <- waiter.LockForNew() }()
+			waitForBlockedFlock(t, info.Sys().(*syscall.Stat_t).Ino)
+
+			if err := owner.Destroy(); err != nil {
+				t.Fatalf("Destroy() failed: %v", err)
+			}
+			if tc.recreate {
+				if err := os.WriteFile(owner.lockPath(), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			owner.UnlockOrDie()
+			if err := <-locked; err != nil {
+				t.Fatalf("LockForNew() failed: %v", err)
+			}
+			defer waiter.UnlockOrDie()
+
+			late := flock.New(waiter.lockPath())
+			defer late.Close()
+			if ok, err := late.TryLock(); err != nil {
+				t.Fatalf("TryLock() failed: %v", err)
+			} else if ok {
+				t.Error("two processes hold the lock for the same container ID")
+			}
+		})
+	}
+}
+
+// waitForBlockedFlock waits until a process waits for a lock on the file with
+// the given inode number.
+func waitForBlockedFlock(t *testing.T, ino uint64) {
+	t.Helper()
+	// Example of a line for a blocked lock, where 456 is the inode number:
+	// "1: -> FLOCK  ADVISORY  WRITE 123 08:01:456 0 EOF".
+	inode := fmt.Sprintf(":%d ", ino)
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {
+		locks, err := os.ReadFile("/proc/locks")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(locks), "\n") {
+			if strings.Contains(line, "-> FLOCK") && strings.Contains(line, inode) {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no process is waiting for the lock, /proc/locks:\n%s", locks)
 		}
 	}
 }
