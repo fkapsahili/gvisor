@@ -1453,7 +1453,8 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 // createGoferFilestores creates the regular files that will back the
 // tmpfs/overlayfs mounts that will overlay some gofer mounts. mountConfs holds
 // the gofer mount config of each mount in c.Spec.Mounts, as returned by
-// specutils.MountConfs.
+// specutils.MountConfs. For a root container, it first removes the self-backed
+// filestores that a previous sandbox with the same ID left behind.
 //
 // Precondition: gofer process must be running.
 func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *sentryapi.PodMountHints, mountConfs []*specutils.GoferMountConf) ([]*os.File, error) {
@@ -1463,6 +1464,12 @@ func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *s
 	// unmounted from the host's mount namespace. We will use /proc/pid/root
 	// to access gofer's mount namespace. See proc_pid_root(5).
 	goferRootfs := fmt.Sprintf("/proc/%d/root", c.GoferPid.Load())
+
+	if specutils.IsRootContainer(c.Spec) {
+		if err := c.removeStaleSelfFilestores(goferRootfs); err != nil {
+			return nil, err
+		}
+	}
 
 	// Handle rootfs first.
 	rootfsConf := c.GoferMountConfs[0]
@@ -1493,6 +1500,39 @@ func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *s
 		hostmm.IMAWorkAroundForMemFile(filestore.Fd())
 	}
 	return goferFilestores, nil
+}
+
+// removeStaleSelfFilestores removes the self-backed filestores that a previous
+// sandbox with the same ID left behind because an unclean shutdown prevented
+// Destroy from running.
+//
+// Preconditions:
+//   - c is a root container that is being created. Its sandbox has not started
+//     and no other sandbox in the same runsc root directory has this ID.
+//   - No filestores have been created for c yet.
+func (c *Container) removeStaleSelfFilestores(goferRootfs string) error {
+	fileName := sentryapi.SelfFilestoreName(c.sandboxID())
+	var removeErr error
+	if err := c.forEachSelfMount(func(mountSrc string) {
+		if removeErr != nil {
+			return
+		}
+		dirPath := path.Join(goferRootfs, mountSrc)
+		dirFD, err := unix.Open(dirPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+		if err != nil {
+			removeErr = fmt.Errorf("failed to open directory %q: %w", dirPath, err)
+			return
+		}
+		defer unix.Close(dirFD)
+		if err := unix.Unlinkat(dirFD, fileName, 0); err == nil {
+			log.Infof("Removed stale filestore file %q from mount source %q", fileName, mountSrc)
+		} else if err != unix.ENOENT {
+			removeErr = fmt.Errorf("failed to remove stale filestore file %q from mount source %q: %w", fileName, mountSrc, err)
+		}
+	}); err != nil {
+		return fmt.Errorf("finding self-backed mounts: %w", err)
+	}
+	return removeErr
 }
 
 func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Overlay2, goferConf specutils.GoferMountConf, mountSrc string, mountHints *sentryapi.PodMountHints) (*os.File, error) {
@@ -1526,37 +1566,20 @@ func (c *Container) createGoferFilestoreInSelf(goferRootfs string, mountSrc stri
 	}
 	defer unix.Close(dirFD)
 
-	openHow := unix.OpenHow{
+	filestoreFD, err := unix.Openat2(dirFD, fileName, &unix.OpenHow{
 		Flags:   uint64(createFlags),
 		Mode:    0666,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
-	}
-	filestoreFD, err := unix.Openat2(dirFD, fileName, &openHow)
-	alreadyExists := err == unix.EEXIST
-	if alreadyExists {
-		// The file is either in use by this sandbox or was left behind by an
-		// unclean shutdown. Open it so that the lock below can tell which.
-		openHow.Flags &^= unix.O_CREAT | unix.O_EXCL
-		openHow.Mode = 0
-		filestoreFD, err = unix.Openat2(dirFD, fileName, &openHow)
-	}
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to create filestore file %q inside %q: %v", fileName, mountSrc, err)
-	}
-	if createFlags&unix.O_EXCL != 0 {
-		// The sandbox inherits this lock with the file and holds it until it
-		// exits, even if it is killed.
-		if err := unix.Flock(filestoreFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-			_ = unix.Close(filestoreFD)
-			if err == unix.EWOULDBLOCK {
-				// Note that if the same submount is mounted multiple times within the
-				// same sandbox, and is not shared, then the overlay option doesn't work
-				// correctly. Because each overlay mount is independent and changes to
-				// one are not visible to the other.
-				return nil, fmt.Errorf("%q mount source already has a filestore file %q; repeated submounts are not supported with overlay optimizations", mountSrc, fileName)
-			}
-			return nil, fmt.Errorf("failed to lock filestore file %q inside %q: %v", fileName, mountSrc, err)
+		if err == unix.EEXIST {
+			// Note that if the same submount is mounted multiple times within the
+			// same sandbox, and is not shared, then the overlay option doesn't work
+			// correctly. Because each overlay mount is independent and changes to
+			// one are not visible to the other.
+			return nil, fmt.Errorf("%q mount source already has a filestore file %q; repeated submounts are not supported with overlay optimizations", mountSrc, fileName)
 		}
+		return nil, fmt.Errorf("failed to create filestore file %q inside %q: %v", fileName, mountSrc, err)
 	}
 	var stat unix.Stat_t
 	if err := unix.Fstat(filestoreFD, &stat); err != nil {
@@ -1570,13 +1593,6 @@ func (c *Container) createGoferFilestoreInSelf(goferRootfs string, mountSrc stri
 	if stat.Nlink != 1 {
 		_ = unix.Close(filestoreFD)
 		return nil, fmt.Errorf("filestore file %q inside %q has unexpected link count: %d", fileName, mountSrc, stat.Nlink)
-	}
-	if alreadyExists {
-		log.Infof("Reusing stale filestore file %q for mount source %q", fileName, mountSrc)
-		if err := unix.Ftruncate(filestoreFD, 0); err != nil {
-			_ = unix.Close(filestoreFD)
-			return nil, fmt.Errorf("failed to truncate stale filestore file %q inside %q: %v", fileName, mountSrc, err)
-		}
 	}
 	log.Debugf("Created filestore file %q for mount source %q", fileName, mountSrc)
 	// Filestore in self should be a named path because it needs to be

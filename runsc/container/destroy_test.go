@@ -22,6 +22,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -124,30 +125,149 @@ func TestDestroySelfFilestore(t *testing.T) {
 	}
 }
 
-// A filestore left behind by an unclean shutdown must not prevent the
-// container from being created again.
-func TestCreateSelfFilestoreReplacesStale(t *testing.T) {
-	mountDir := t.TempDir()
-	c := &Container{Saver: StateFile{ID: FullID{SandboxID: "sandbox", ContainerID: "container"}}}
-	filestore := sentryapi.SelfFilestorePath(mountDir, c.sandboxID())
-	if err := os.WriteFile(filestore, []byte("stale"), 0600); err != nil {
-		t.Fatal(err)
-	}
+func TestCreateGoferFilestoresStale(t *testing.T) {
+	const staleData = "stale"
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		// stale is true if all mount sources have a filestore already.
+		stale bool
+		// repeatMount is true if the bind mount source is mounted twice.
+		repeatMount bool
+		// shareMount is true if the bind mount is shared within the pod.
+		shareMount bool
+		wantErr    bool
+	}{
+		{
+			name: "no leftovers",
+		},
+		{
+			name:  "leftovers",
+			stale: true,
+		},
+		{
+			name:        "sandbox container with leftovers",
+			annotations: map[string]string{specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeSandbox},
+			stale:       true,
+		},
+		{
+			name:        "subcontainer with leftovers",
+			annotations: map[string]string{specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeContainer},
+			stale:       true,
+			wantErr:     true,
+		},
+		{
+			name:       "shared mount with leftovers",
+			stale:      true,
+			shareMount: true,
+		},
+		{
+			name:        "repeated mount",
+			repeatMount: true,
+			wantErr:     true,
+		},
+		{
+			name:        "repeated mount with leftovers",
+			stale:       true,
+			repeatMount: true,
+			wantErr:     true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir, bindDir := t.TempDir(), t.TempDir()
+			selfConf := specutils.GoferMountConf{Lower: specutils.Lisafs, Upper: specutils.SelfOverlay}
+			c := &Container{
+				Spec: &specs.Spec{
+					Root:        &specs.Root{Path: rootDir},
+					Mounts:      []specs.Mount{{Type: "bind", Source: bindDir, Destination: "/mnt"}},
+					Annotations: tc.annotations,
+				},
+				Saver:           StateFile{ID: FullID{SandboxID: "sandbox", ContainerID: "container"}},
+				GoferMountConfs: specutils.GoferMountConfFlags{selfConf, selfConf},
+			}
+			if tc.repeatMount {
+				c.Spec.Mounts = append(c.Spec.Mounts, specs.Mount{Type: "bind", Source: bindDir, Destination: "/mnt2"})
+				c.GoferMountConfs = append(c.GoferMountConfs, selfConf)
+			}
+			mountHints := &sentryapi.PodMountHints{}
+			if tc.shareMount {
+				var err error
+				mountHints, err = sentryapi.NewPodMountHints(&specs.Spec{Annotations: map[string]string{
+					sentryapi.MountPrefix + "vol.source": bindDir,
+					sentryapi.MountPrefix + "vol.type":   "tmpfs",
+					sentryapi.MountPrefix + "vol.share":  "pod",
+				}})
+				if err != nil {
+					t.Fatalf("NewPodMountHints() failed: %v", err)
+				}
+				if hint := mountHints.FindMount(bindDir); hint == nil || !hint.ShouldShareMount() {
+					t.Fatalf("mount %q is not shared", bindDir)
+				}
+			}
+			// The test process stands in for the gofer. Both have the same root.
+			c.GoferPid.Store(os.Getpid())
+			filestores := []string{
+				sentryapi.SelfFilestorePath(rootDir, c.sandboxID()),
+				sentryapi.SelfFilestorePath(bindDir, c.sandboxID()),
+			}
+			if tc.stale {
+				for _, filestore := range filestores {
+					if err := os.WriteFile(filestore, []byte(staleData), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 
-	f, err := c.createGoferFilestoreInSelf("", mountDir, &sentryapi.PodMountHints{})
-	if err != nil {
-		t.Fatalf("createGoferFilestoreInSelf() with a stale filestore failed: %v", err)
-	}
-	defer f.Close()
-	if stat, err := f.Stat(); err != nil {
-		t.Fatal(err)
-	} else if stat.Size() != 0 {
-		t.Errorf("filestore size = %d, want 0", stat.Size())
+			mountConfs, err := specutils.MountConfs(c.Spec.Mounts, c.GoferMountConfs)
+			if err != nil {
+				t.Fatalf("MountConfs() failed: %v", err)
+			}
+			files, err := c.createGoferFilestores(config.Overlay2{}, mountHints, mountConfs)
+			for _, f := range files {
+				defer f.Close()
+			}
+
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "repeated submounts are not supported") {
+					t.Errorf("createGoferFilestores() = %v, want a repeated submounts error", err)
+				}
+				if !specutils.IsRootContainer(c.Spec) {
+					for _, filestore := range filestores {
+						if data, err := os.ReadFile(filestore); err != nil || string(data) != staleData {
+							t.Errorf("ReadFile(%q) = %q, %v, want %q", filestore, data, err, staleData)
+						}
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("createGoferFilestores() failed: %v", err)
+			}
+			if len(files) != len(filestores) {
+				t.Fatalf("createGoferFilestores() returned %d files, want %d", len(files), len(filestores))
+			}
+			for i, f := range files {
+				got, err := f.Stat()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Size() != 0 {
+					t.Errorf("filestore %q has size %d, want 0", filestores[i], got.Size())
+				}
+				want, err := os.Stat(filestores[i])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !os.SameFile(got, want) {
+					t.Errorf("returned file %d is not the file at %q", i, filestores[i])
+				}
+			}
+		})
 	}
 }
 
-// A filestore that is still in use must not be replaced.
-func TestCreateSelfFilestoreRejectsInUse(t *testing.T) {
+// An unshared mount must not reuse a filestore that already exists.
+func TestCreateSelfFilestoreRejectsExisting(t *testing.T) {
 	mountDir := t.TempDir()
 	c := &Container{Saver: StateFile{ID: FullID{SandboxID: "sandbox", ContainerID: "container"}}}
 
@@ -159,6 +279,6 @@ func TestCreateSelfFilestoreRejectsInUse(t *testing.T) {
 
 	if f2, err := c.createGoferFilestoreInSelf("", mountDir, &sentryapi.PodMountHints{}); err == nil {
 		f2.Close()
-		t.Error("second createGoferFilestoreInSelf() succeeded, want an error while the filestore is in use")
+		t.Error("second createGoferFilestoreInSelf() succeeded, want an error because the filestore exists")
 	}
 }
