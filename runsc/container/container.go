@@ -1526,20 +1526,37 @@ func (c *Container) createGoferFilestoreInSelf(goferRootfs string, mountSrc stri
 	}
 	defer unix.Close(dirFD)
 
-	filestoreFD, err := unix.Openat2(dirFD, fileName, &unix.OpenHow{
+	openHow := unix.OpenHow{
 		Flags:   uint64(createFlags),
 		Mode:    0666,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
-	})
+	}
+	filestoreFD, err := unix.Openat2(dirFD, fileName, &openHow)
+	alreadyExists := err == unix.EEXIST
+	if alreadyExists {
+		// The file is either in use by this sandbox or was left behind by an
+		// unclean shutdown. Open it so that the lock below can tell which.
+		openHow.Flags &^= unix.O_CREAT | unix.O_EXCL
+		openHow.Mode = 0
+		filestoreFD, err = unix.Openat2(dirFD, fileName, &openHow)
+	}
 	if err != nil {
-		if err == unix.EEXIST {
-			// Note that if the same submount is mounted multiple times within the
-			// same sandbox, and is not shared, then the overlay option doesn't work
-			// correctly. Because each overlay mount is independent and changes to
-			// one are not visible to the other.
-			return nil, fmt.Errorf("%q mount source already has a filestore file %q; repeated submounts are not supported with overlay optimizations", mountSrc, fileName)
-		}
 		return nil, fmt.Errorf("failed to create filestore file %q inside %q: %v", fileName, mountSrc, err)
+	}
+	if createFlags&unix.O_EXCL != 0 {
+		// The sandbox inherits this lock with the file and holds it until it
+		// exits, even if it is killed.
+		if err := unix.Flock(filestoreFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			_ = unix.Close(filestoreFD)
+			if err == unix.EWOULDBLOCK {
+				// Note that if the same submount is mounted multiple times within the
+				// same sandbox, and is not shared, then the overlay option doesn't work
+				// correctly. Because each overlay mount is independent and changes to
+				// one are not visible to the other.
+				return nil, fmt.Errorf("%q mount source already has a filestore file %q; repeated submounts are not supported with overlay optimizations", mountSrc, fileName)
+			}
+			return nil, fmt.Errorf("failed to lock filestore file %q inside %q: %v", fileName, mountSrc, err)
+		}
 	}
 	var stat unix.Stat_t
 	if err := unix.Fstat(filestoreFD, &stat); err != nil {
@@ -1553,6 +1570,13 @@ func (c *Container) createGoferFilestoreInSelf(goferRootfs string, mountSrc stri
 	if stat.Nlink != 1 {
 		_ = unix.Close(filestoreFD)
 		return nil, fmt.Errorf("filestore file %q inside %q has unexpected link count: %d", fileName, mountSrc, stat.Nlink)
+	}
+	if alreadyExists {
+		log.Infof("Reusing stale filestore file %q for mount source %q", fileName, mountSrc)
+		if err := unix.Ftruncate(filestoreFD, 0); err != nil {
+			_ = unix.Close(filestoreFD)
+			return nil, fmt.Errorf("failed to truncate stale filestore file %q inside %q: %v", fileName, mountSrc, err)
+		}
 	}
 	log.Debugf("Created filestore file %q for mount source %q", fileName, mountSrc)
 	// Filestore in self should be a named path because it needs to be

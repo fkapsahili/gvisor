@@ -123,3 +123,42 @@ func TestDestroySelfFilestore(t *testing.T) {
 		}
 	}
 }
+
+// A filestore left behind by an unclean shutdown must not prevent the
+// container from being created again.
+func TestCreateSelfFilestoreReplacesStale(t *testing.T) {
+	mountDir := t.TempDir()
+	c := &Container{Saver: StateFile{ID: FullID{SandboxID: "sandbox", ContainerID: "container"}}}
+	filestore := sentryapi.SelfFilestorePath(mountDir, c.sandboxID())
+	if err := os.WriteFile(filestore, []byte("stale"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := c.createGoferFilestoreInSelf("", mountDir, &sentryapi.PodMountHints{})
+	if err != nil {
+		t.Fatalf("createGoferFilestoreInSelf() with a stale filestore failed: %v", err)
+	}
+	defer f.Close()
+	if stat, err := f.Stat(); err != nil {
+		t.Fatal(err)
+	} else if stat.Size() != 0 {
+		t.Errorf("filestore size = %d, want 0", stat.Size())
+	}
+}
+
+// A filestore that is still in use must not be replaced.
+func TestCreateSelfFilestoreRejectsInUse(t *testing.T) {
+	mountDir := t.TempDir()
+	c := &Container{Saver: StateFile{ID: FullID{SandboxID: "sandbox", ContainerID: "container"}}}
+
+	f, err := c.createGoferFilestoreInSelf("", mountDir, &sentryapi.PodMountHints{})
+	if err != nil {
+		t.Fatalf("first createGoferFilestoreInSelf() failed: %v", err)
+	}
+	defer f.Close()
+
+	if f2, err := c.createGoferFilestoreInSelf("", mountDir, &sentryapi.PodMountHints{}); err == nil {
+		f2.Close()
+		t.Error("second createGoferFilestoreInSelf() succeeded, want an error while the filestore is in use")
+	}
+}
